@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>城市开车模拟器</title>
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #101820;
+    font-family: Arial, "Microsoft YaHei", sans-serif;
+    touch-action: none;
+  }
+  canvas { display:block; width:100vw; height:100vh; background:#17202a; }
+  #hud {
+    position: fixed;
+    left: 10px;
+    top: 10px;
+    right: 10px;
+    z-index: 5;
+    display: flex;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .panel {
+    color: #f8fafc;
+    background: rgba(15,23,42,.82);
+    border: 1px solid rgba(226,232,240,.34);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.45;
+    text-shadow: 0 1px 2px #000;
+  }
+  #message { flex: 1; color: #fde68a; }
+  #keys {
+    position: fixed;
+    left: 50%;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    z-index: 5;
+    color: #f8fafc;
+    background: rgba(15,23,42,.84);
+    border: 1px solid rgba(226,232,240,.34);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div class="panel">
+    车辆：<span id="carText">小轿车</span><br>
+    等级：<span id="levelText">1</span><br>
+    金钱：$<span id="moneyText">0</span>
+  </div>
+  <div class="panel">
+    时间：<span id="timeText">白天</span><br>
+    车况：<span id="hpText">100</span><br>
+    警戒：<span id="wantedText">0</span>
+  </div>
+  <div class="panel">
+    乘客：<span id="passengerText">无</span><br>
+    任务：<span id="jobText">找乘客</span><br>
+    速度：<span id="speedText">0</span>
+  </div>
+  <div id="message" class="panel">方向键开车。白天接客赚钱，晚上偶尔接到危险乘客。撞到人会引来警车。</div>
+</div>
+<div id="keys">↑ 前进　↓ 后退　← 左转/左移　→ 右转/右移　空格 特殊能力　R 重新开始</div>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const hud = {
+  car: document.getElementById("carText"),
+  level: document.getElementById("levelText"),
+  money: document.getElementById("moneyText"),
+  time: document.getElementById("timeText"),
+  hp: document.getElementById("hpText"),
+  wanted: document.getElementById("wantedText"),
+  passenger: document.getElementById("passengerText"),
+  job: document.getElementById("jobText"),
+  speed: document.getElementById("speedText"),
+  message: document.getElementById("message")
+};
+
+const keys = {};
+const WORLD = 4200;
+const DAY_LEN = 60 * 300;
+const NIGHT_LEN = 60 * 300;
+const carTypes = [
+  { name: "小轿车", color: "#facc15", max: 5.2, skill: "鸣笛", reward: 30 },
+  { name: "救护车", color: "#f8fafc", max: 5.8, skill: "急救鸣笛", reward: 48 },
+  { name: "消防车", color: "#ef4444", max: 4.8, skill: "水枪", reward: 70 }
+];
+let tick = 0;
+let cameraX = 0;
+let cameraY = 0;
+let messageTimer = 0;
+let gameOver = false;
+let player;
+let money = 0;
+let level = 1;
+let carIndex = 0;
+let pedestrians = [];
+let passengers = [];
+let police = [];
+let bullets = [];
+let sprays = [];
+let buildings = [];
+let trees = [];
+let currentPassenger = null;
+let wanted = 0;
+let jobTarget = null;
+let dropTimer = 0;
+
+function resize() {
+  canvas.width = Math.max(1, innerWidth);
+  canvas.height = Math.max(1, innerHeight);
+}
+
+function say(t) {
+  hud.message.textContent = t;
+  messageTimer = 220;
+}
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function isNight() {
+  const t = tick % (DAY_LEN + NIGHT_LEN);
+  return t >= DAY_LEN;
+}
+
+function init() {
+  tick = 0;
+  money = 0;
+  level = 1;
+  carIndex = 0;
+  wanted = 0;
+  gameOver = false;
+  currentPassenger = null;
+  jobTarget = null;
+  player = { x: WORLD / 2, y: WORLD / 2, angle: -Math.PI / 2, speed: 0, hp: 100, skillCd: 0 };
+  pedestrians = [];
+  passengers = [];
+  police = [];
+  bullets = [];
+  sprays = [];
+  buildings = [];
+  trees = [];
+  buildCity();
+  for (let i = 0; i < 70; i++) spawnPedestrian();
+  for (let i = 0; i < 10; i++) spawnPassenger();
+  say("城市开始营业。白天接客赚钱，撞到行人会触发警车。");
+}
+
+function buildCity() {
+  for (let x = 180; x < WORLD; x += 420) {
+    for (let y = 180; y < WORLD; y += 420) {
+      const nearRoad = x % 700 < 120 || y % 700 < 120;
+      if (!nearRoad && Math.random() < .85) {
+        buildings.push({ x: x + Math.random() * 80, y: y + Math.random() * 80, w: 160 + Math.random() * 90, h: 120 + Math.random() * 100, color: Math.random() < .25 ? "#4b5563" : "#334155" });
+      }
+      if (Math.random() < .35) trees.push({ x: x + Math.random() * 260, y: y + Math.random() * 260 });
+    }
+  }
+}
+
+function roadAt(v) {
+  return Math.abs((v % 700) - 350) < 72;
+}
+
+function isRoad(x, y) {
+  return roadAt(x) || roadAt(y);
+}
+
+function randomRoadPoint() {
+  for (let i = 0; i < 100; i++) {
+    const x = 120 + Math.random() * (WORLD - 240);
+    const y = 120 + Math.random() * (WORLD - 240);
+    if (isRoad(x, y)) return { x, y };
+  }
+  return { x: WORLD / 2, y: WORLD / 2 };
+}
+
+function spawnPedestrian() {
+  const p = randomRoadPoint();
+  pedestrians.push({ x: p.x, y: p.y, vx: (Math.random() - .5) * .7, vy: (Math.random() - .5) * .7, hp: 10, down: 0, color: Math.random() < .5 ? "#60a5fa" : "#fb7185" });
+}
+
+function spawnPassenger() {
+  const p = randomRoadPoint();
+  const dangerous = isNight() && Math.random() < .28;
+  passengers.push({ x: p.x, y: p.y, dangerous, picked: false, color: dangerous ? "#991b1b" : "#22c55e" });
+}
+
+function upgradeCar() {
+  if (money >= 150 && carIndex === 0) {
+    money -= 150;
+    carIndex = 1;
+    level = 2;
+    player.hp = Math.min(130, player.hp + 35);
+    say("车辆升级成救护车！更快，接客奖励更高。");
+  } else if (money >= 320 && carIndex === 1) {
+    money -= 320;
+    carIndex = 2;
+    level = 3;
+    player.hp = Math.min(160, player.hp + 45);
+    say("车辆升级成消防车！空格可以喷水枪。");
+  }
+}
+
+function update() {
+  tick++;
+  if (!gameOver) {
+    updatePlayer();
+    updatePedestrians();
+    updatePassengers();
+    updatePolice();
+    updateBullets();
+    updateSprays();
+    updateWanted();
+    upgradeCar();
+    if (Math.random() < .006 && passengers.length < 16) spawnPassenger();
+    if (Math.random() < .012 && pedestrians.length < 90) spawnPedestrian();
+    if (player.hp <= 0) {
+      gameOver = true;
+      say("车被打坏了，游戏重新开始请按 R。");
+    }
+  }
+  updateCamera();
+  updateHud();
+  if (messageTimer > 0) messageTimer--;
+  if (messageTimer === 0) hud.message.textContent = isNight() ? "夜晚接客更赚钱，但可能遇到危险乘客。" : "白天五分钟。找绿色乘客，送到黄圈赚钱。";
+}
+
+function updatePlayer() {
+  const car = carTypes[carIndex];
+  if (keys.arrowup) player.speed += .15;
+  if (keys.arrowdown) player.speed -= .15;
+  player.speed *= .985;
+  player.speed = clamp(player.speed, -2.6, car.max);
+  if (keys.arrowleft) player.angle -= .052 * (player.speed >= 0 ? 1 : -1);
+  if (keys.arrowright) player.angle += .052 * (player.speed >= 0 ? 1 : -1);
+  player.x += Math.cos(player.angle) * player.speed;
+  player.y += Math.sin(player.angle) * player.speed;
+  player.x = clamp(player.x, 30, WORLD - 30);
+  player.y = clamp(player.y, 30, WORLD - 30);
+  if (!isRoad(player.x, player.y)) player.speed *= .94;
+  collideBuildings();
+  checkPedestrianHits();
+  if (player.skillCd > 0) player.skillCd--;
+  if (keys[" "] && player.skillCd <= 0) useSkill();
+}
+
+function collideBuildings() {
+  for (const b of buildings) {
+    if (player.x > b.x - 18 && player.x < b.x + b.w + 18 && player.y > b.y - 18 && player.y < b.y + b.h + 18) {
+      player.x -= Math.cos(player.angle) * player.speed * 2;
+      player.y -= Math.sin(player.angle) * player.speed * 2;
+      player.speed *= -.35;
+      player.hp -= .08;
+    }
+  }
+}
+
+function checkPedestrianHits() {
+  for (const p of pedestrians) {
+    if (p.down > 0) continue;
+    if (dist(player, p) < 28 && Math.abs(player.speed) > 1.6) {
+      p.down = 360;
+      p.vx = Math.cos(player.angle) * 3.2;
+      p.vy = Math.sin(player.angle) * 3.2;
+      money += 10;
+      wanted += 35;
+      say("撞倒了路人，车辆经验增加，但警车会赶来！");
+      if (wanted > 40 && police.length < 4) spawnPolice();
+    }
+  }
+}
+
+function useSkill() {
+  const car = carTypes[carIndex];
+  player.skillCd = 42;
+  if (carIndex === 2) {
+    for (let i = 0; i < 8; i++) {
+      sprays.push({ x: player.x, y: player.y, angle: player.angle + (i - 3.5) * .045, life: 42, speed: 8 + i * .18 });
+    }
+    say("消防车喷水枪：滋——！");
+  } else {
+    wanted = Math.max(0, wanted - (carIndex === 1 ? 8 : 4));
+    say(car.skill + "响了：叭叭！附近车辆让开。");
+  }
+}
+
+function updatePedestrians() {
+  for (const p of pedestrians) {
+    if (p.down > 0) {
+      p.down--;
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vx *= .93;
+      p.vy *= .93;
+      continue;
+    }
+    if (Math.random() < .02) {
+      p.vx += (Math.random() - .5) * .5;
+      p.vy += (Math.random() - .5) * .5;
+    }
+    if (dist(player, p) < 90) {
+      const d = Math.max(1, dist(player, p));
+      p.vx += (p.x - player.x) / d * .12;
+      p.vy += (p.y - player.y) / d * .12;
+    }
+    p.vx = clamp(p.vx * .96, -1.1, 1.1);
+    p.vy = clamp(p.vy * .96, -1.1, 1.1);
+    p.x = clamp(p.x + p.vx, 20, WORLD - 20);
+    p.y = clamp(p.y + p.vy, 20, WORLD - 20);
+  }
+  pedestrians = pedestrians.filter(p => p.down > 0 || Math.random() > .0007);
+}
+
+function updatePassengers() {
+  if (!currentPassenger) {
+    for (const p of passengers) {
+      if (!p.picked && dist(player, p) < 42 && Math.abs(player.speed) < 2.2) {
+        p.picked = true;
+        currentPassenger = p;
+        jobTarget = randomRoadPoint();
+        dropTimer = 0;
+        say(p.dangerous ? "危险乘客上车了：照我说的开，不然我开枪！" : "乘客上车了，把他送到黄色目的地。");
+        break;
+      }
+    }
+  } else {
+    dropTimer++;
+    if (currentPassenger.dangerous && dropTimer % 110 === 0) {
+      if (dist(player, jobTarget) > 420 || Math.abs(player.speed) < .7) {
+        bullets.push({ x: player.x, y: player.y, vx: Math.cos(player.angle + Math.PI) * 6, vy: Math.sin(player.angle + Math.PI) * 6, life: 60, fromPassenger: true });
+        player.hp -= 8;
+        wanted += 18;
+        say("危险乘客开枪，叮叮叮！车况下降。");
+      }
+    }
+    if (dist(player, jobTarget) < 55) {
+      const reward = (currentPassenger.dangerous ? 120 : carTypes[carIndex].reward) + (isNight() ? 25 : 0);
+      money += reward;
+      say((currentPassenger.dangerous ? "危险乘客" : "乘客") + "下车，获得 $" + reward + "。");
+      if (currentPassenger.dangerous) {
+        const p = { x: player.x + Math.cos(player.angle + Math.PI / 2) * 38, y: player.y + Math.sin(player.angle + Math.PI / 2) * 38, vx: 0, vy: 0, hp: 10, down: 0, color: "#7f1d1d", armed: true };
+        pedestrians.push(p);
+      }
+      currentPassenger = null;
+      jobTarget = null;
+    }
+  }
+}
+
+function updateWanted() {
+  if (wanted > 0) wanted -= .018;
+  if (wanted > 55 && police.length < 1) spawnPolice();
+  if (wanted > 100 && police.length < 3 && Math.random() < .01) spawnPolice();
+}
+
+function spawnPolice() {
+  const side = Math.floor(Math.random() * 4);
+  const p = side === 0 ? { x: player.x - 650, y: player.y } : side === 1 ? { x: player.x + 650, y: player.y } : side === 2 ? { x: player.x, y: player.y - 650 } : { x: player.x, y: player.y + 650 };
+  police.push({ x: clamp(p.x, 20, WORLD - 20), y: clamp(p.y, 20, WORLD - 20), angle: 0, speed: 3.4, hp: 80, siren: Math.random() * 100 });
+  say("远处传来警笛：呜呜呜！");
+}
+
+function updatePolice() {
+  for (const c of police) {
+    const d = Math.max(1, dist(c, player));
+    const targetAngle = Math.atan2(player.y - c.y, player.x - c.x);
+    c.angle += angleDiff(c.angle, targetAngle) * .06;
+    c.speed += (wanted > 40 ? 3.9 : 2.4 - c.speed) * .015;
+    c.x += Math.cos(c.angle) * c.speed;
+    c.y += Math.sin(c.angle) * c.speed;
+    c.siren += .18;
+    if (d < 42) {
+      player.hp -= .18;
+      player.speed *= .96;
+      wanted += .08;
+    }
+  }
+  police = police.filter(c => dist(c, player) < 1100 || wanted > 35);
+}
+
+function updateBullets() {
+  for (const b of bullets) {
+    b.x += b.vx;
+    b.y += b.vy;
+    b.life--;
+  }
+  bullets = bullets.filter(b => b.life > 0);
+}
+
+function updateSprays() {
+  for (const s of sprays) {
+    s.x += Math.cos(s.angle) * s.speed;
+    s.y += Math.sin(s.angle) * s.speed;
+    s.life--;
+    for (const p of pedestrians) {
+      if (p.down <= 0 && dist(s, p) < 24) {
+        p.down = 220;
+        p.vx = Math.cos(s.angle) * 2;
+        p.vy = Math.sin(s.angle) * 2;
+        money += 6;
+        wanted += 7;
+      }
+    }
+    for (const c of police) {
+      if (dist(s, c) < 28) {
+        c.hp -= 7;
+        c.speed *= .82;
+      }
+    }
+  }
+  sprays = sprays.filter(s => s.life > 0);
+  police = police.filter(c => c.hp > 0);
+}
+
+function angleDiff(a, b) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function updateCamera() {
+  cameraX += (player.x - canvas.width / 2 - cameraX) * .08;
+  cameraY += (player.y - canvas.height / 2 - cameraY) * .08;
+  cameraX = clamp(cameraX, 0, WORLD - canvas.width);
+  cameraY = clamp(cameraY, 0, WORLD - canvas.height);
+}
+
+function updateHud() {
+  hud.car.textContent = carTypes[carIndex].name;
+  hud.level.textContent = level;
+  hud.money.textContent = money;
+  hud.time.textContent = isNight() ? "夜晚" : "白天";
+  hud.hp.textContent = Math.max(0, Math.ceil(player.hp));
+  hud.wanted.textContent = Math.ceil(wanted);
+  hud.passenger.textContent = currentPassenger ? currentPassenger.dangerous ? "危险乘客" : "普通乘客" : "无";
+  hud.job.textContent = gameOver ? "按 R 重开" : currentPassenger ? "送到黄圈" : wanted > 40 ? "甩开警车" : "找乘客";
+  hud.speed.textContent = Math.abs(player.speed).toFixed(1);
+}
+
+function draw() {
+  drawCity();
+  drawPassengers();
+  drawPedestrians();
+  drawPolice();
+  drawSprays();
+  drawBullets();
+  drawCar(player.x, player.y, player.angle, carTypes[carIndex].color, carTypes[carIndex].name, 1);
+  drawDestination();
+  drawNightOverlay();
+  if (gameOver) drawGameOver();
+}
+
+function drawCity() {
+  ctx.fillStyle = "#1f7a3a";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const startX = Math.floor(cameraX / 700) * 700;
+  const startY = Math.floor(cameraY / 700) * 700;
+  ctx.fillStyle = "#334155";
+  for (let x = startX - 700; x < cameraX + canvas.width + 700; x += 700) {
+    ctx.fillRect(x - cameraX + 278, -cameraY, 144, WORLD);
+  }
+  for (let y = startY - 700; y < cameraY + canvas.height + 700; y += 700) {
+    ctx.fillRect(-cameraX, y - cameraY + 278, WORLD, 144);
+  }
+  ctx.strokeStyle = "rgba(255,255,255,.22)";
+  ctx.setLineDash([26, 24]);
+  for (let x = startX - 700; x < cameraX + canvas.width + 700; x += 700) {
+    ctx.beginPath();
+    ctx.moveTo(x - cameraX + 350, -cameraY);
+    ctx.lineTo(x - cameraX + 350, WORLD - cameraY);
+    ctx.stroke();
+  }
+  for (let y = startY - 700; y < cameraY + canvas.height + 700; y += 700) {
+    ctx.beginPath();
+    ctx.moveTo(-cameraX, y - cameraY + 350);
+    ctx.lineTo(WORLD - cameraX, y - cameraY + 350);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for (const b of buildings) drawBuilding(b);
+  for (const t of trees) drawTree(t);
+}
+
+function drawBuilding(b) {
+  const x = b.x - cameraX, y = b.y - cameraY;
+  if (x > canvas.width || y > canvas.height || x + b.w < 0 || y + b.h < 0) return;
+  ctx.fillStyle = b.color;
+  ctx.fillRect(x, y, b.w, b.h);
+  ctx.fillStyle = "rgba(255,255,255,.18)";
+  for (let wx = x + 18; wx < x + b.w - 12; wx += 34) {
+    for (let wy = y + 16; wy < y + b.h - 12; wy += 30) ctx.fillRect(wx, wy, 12, 10);
+  }
+  ctx.strokeStyle = "rgba(0,0,0,.35)";
+  ctx.strokeRect(x, y, b.w, b.h);
+}
+
+function drawTree(t) {
+  const x = t.x - cameraX, y = t.y - cameraY;
+  if (x < -30 || y < -30 || x > canvas.width + 30 || y > canvas.height + 30) return;
+  ctx.fillStyle = "#854d0e";
+  ctx.fillRect(x - 3, y, 6, 18);
+  ctx.fillStyle = "#166534";
+  ctx.beginPath();
+  ctx.arc(x, y, 18, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawCar(c, yObj, angle, color, label, scale) {
+  let x, y;
+  if (typeof c === "object") { x = c.x - cameraX; y = c.y - cameraY; angle = c.angle; }
+  else { x = c - cameraX; y = yObj - cameraY; }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.fillStyle = "rgba(0,0,0,.25)";
+  ctx.fillRect(-19 * scale, -13 * scale, 38 * scale, 26 * scale);
+  ctx.fillStyle = color;
+  ctx.fillRect(-22 * scale, -12 * scale, 44 * scale, 24 * scale);
+  ctx.fillStyle = "#bfdbfe";
+  ctx.fillRect(3 * scale, -8 * scale, 12 * scale, 16 * scale);
+  ctx.fillStyle = "#111827";
+  ctx.fillRect(-17 * scale, -16 * scale, 9 * scale, 5 * scale);
+  ctx.fillRect(8 * scale, -16 * scale, 9 * scale, 5 * scale);
+  ctx.fillRect(-17 * scale, 11 * scale, 9 * scale, 5 * scale);
+  ctx.fillRect(8 * scale, 11 * scale, 9 * scale, 5 * scale);
+  if (label === "救护车") {
+    ctx.fillStyle = "#ef4444";
+    ctx.fillRect(-4 * scale, -4 * scale, 8 * scale, 8 * scale);
+  }
+  if (label === "消防车") {
+    ctx.fillStyle = "#fef3c7";
+    ctx.fillRect(-8 * scale, -3 * scale, 20 * scale, 6 * scale);
+  }
+  ctx.restore();
+}
+
+function drawPedestrians() {
+  for (const p of pedestrians) {
+    const x = p.x - cameraX, y = p.y - cameraY;
+    if (x < -40 || y < -40 || x > canvas.width + 40 || y > canvas.height + 40) continue;
+    ctx.fillStyle = p.down > 0 ? "#94a3b8" : p.color;
+    ctx.beginPath();
+    ctx.arc(x, y, p.armed ? 12 : 9, 0, Math.PI * 2);
+    ctx.fill();
+    if (p.armed) {
+      ctx.fillStyle = "#111827";
+      ctx.fillRect(x + 8, y - 2, 14, 4);
+    }
+  }
+}
+
+function drawPassengers() {
+  for (const p of passengers) {
+    if (p.picked) continue;
+    const x = p.x - cameraX, y = p.y - cameraY;
+    if (x < -40 || y < -40 || x > canvas.width + 40 || y > canvas.height + 40) continue;
+    ctx.fillStyle = p.dangerous ? "#7f1d1d" : "#22c55e";
+    ctx.beginPath();
+    ctx.arc(x, y, 13 + Math.sin(tick * .08) * 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.font = "11px Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(p.dangerous ? "危险" : "乘客", x, y - 19);
+  }
+}
+
+function drawPolice() {
+  for (const c of police) {
+    drawCar(c, 0, c.angle, "#2563eb", "警车", .95);
+    const x = c.x - cameraX, y = c.y - cameraY;
+    ctx.fillStyle = Math.floor(c.siren) % 2 ? "#ef4444" : "#60a5fa";
+    ctx.beginPath();
+    ctx.arc(x, y - 20, 6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawSprays() {
+  ctx.strokeStyle = "rgba(125,211,252,.8)";
+  ctx.lineWidth = 4;
+  for (const s of sprays) {
+    const x = s.x - cameraX, y = s.y - cameraY;
+    ctx.beginPath();
+    ctx.moveTo(x - Math.cos(s.angle) * 16, y - Math.sin(s.angle) * 16);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+  }
+}
+
+function drawBullets() {
+  ctx.fillStyle = "#fde047";
+  for (const b of bullets) {
+    ctx.beginPath();
+    ctx.arc(b.x - cameraX, b.y - cameraY, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawDestination() {
+  if (!jobTarget) return;
+  const x = jobTarget.x - cameraX, y = jobTarget.y - cameraY;
+  ctx.strokeStyle = "#facc15";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(x, y, 42 + Math.sin(tick * .08) * 4, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = "#fef3c7";
+  ctx.font = "13px Arial";
+  ctx.textAlign = "center";
+  ctx.fillText("目的地", x, y - 50);
+}
+
+function drawNightOverlay() {
+  if (!isNight()) return;
+  ctx.fillStyle = "rgba(2,6,23,.45)";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const x = player.x - cameraX, y = player.y - cameraY;
+  const g = ctx.createRadialGradient(x, y, 40, x, y, 260);
+  g.addColorStop(0, "rgba(255,244,180,0)");
+  g.addColorStop(1, "rgba(2,6,23,.55)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawGameOver() {
+  const w = Math.min(430, canvas.width - 32);
+  const h = 150;
+  const x = (canvas.width - w) / 2;
+  const y = canvas.height * .3;
+  ctx.fillStyle = "rgba(15,23,42,.94)";
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#ef4444";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = "#fff";
+  ctx.font = "24px Arial";
+  ctx.textAlign = "center";
+  ctx.fillText("游戏结束", x + w / 2, y + 56);
+  ctx.font = "15px Arial";
+  ctx.fillText("按 R 重新开始", x + w / 2, y + 94);
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " ", "r"].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (k === "r") init();
+});
+
+addEventListener("keyup", e => {
+  keys[e.key.toLowerCase()] = false;
+});
+
+resize();
+addEventListener("resize", resize);
+init();
+loop();
+</script>
+</body>
+</html>
